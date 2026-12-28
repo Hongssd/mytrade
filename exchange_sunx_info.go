@@ -1,6 +1,7 @@
 package mytrade
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/Hongssd/mysunxapi"
@@ -18,7 +19,7 @@ type sunxContractInfo struct {
 type SunxExchangeInfo struct {
 	ExchangeBase
 
-	isLoaded            bool
+	cache               exchangeInfoCache
 	swapSymbolMap       *MySyncMap[string, *sunxContractInfo]
 	swapExchangeInfoMap *MySyncMap[string, TradeSymbolInfo]
 }
@@ -27,57 +28,116 @@ type sunxSymbolInfo struct {
 	symbolInfo
 }
 
-func (i *SunxExchangeInfo) loadExchangeInfo() error {
-	i.swapSymbolMap = GetPointer(NewMySyncMap[string, *sunxContractInfo]())
+const sunxRiskLimitFetchAttempts = 3
 
-	var err error
-	swapRes, err := sunx.NewPublicRestClient().NewPublicRestPublicContractInfo().Do()
+type sunxRiskLimitFetcher func(contractCode string) (maxLeverage, minVolume, maxVolume string, err error)
+
+func (i *SunxExchangeInfo) loadExchangeInfo() error {
+	swapRes, err := requireExchangeInfoResult(sunx.NewPublicRestClient().NewPublicRestPublicContractInfo().Do())
 	if err != nil {
 		return err
 	}
 
-	for _, v := range swapRes.Data {
-		riskLimitRes, err := sunx.NewPublicRestClient().NewPublicRestPublicRiskLimit().ContractCode(v.ContractCode).Do()
-		if err != nil {
-			log.Errorf("[%s] %s", v.ContractCode, err.Error())
-			continue
-		}
-		if len(riskLimitRes.Data) == 0 {
-			log.Errorf("[%s] %s", v.ContractCode, "data is empty")
-			continue
-		}
-		maxLeverage := riskLimitRes.Data[0].MaxLever
-		minVolume := riskLimitRes.Data[0].MinVolume
-		maxVolume := riskLimitRes.Data[0].MaxVolume
-
-		i.swapSymbolMap.Store(v.ContractCode, &sunxContractInfo{
-			PublicRestPublicContractInfoResRow: v,
-			MinLeverage:                        "1",
-			MaxLeverage:                        maxLeverage,
-			MinVolume:                          minVolume,
-			MaxVolume:                          maxVolume,
-		})
+	swapSymbolMap := GetPointer(NewMySyncMap[string, *sunxContractInfo]())
+	skipped := sunxFillSwapSymbolMap(swapSymbolMap, swapRes.Data, fetchSunxContractRiskLimit)
+	if i.cache.isLoaded() {
+		sunxMergeSkippedContracts(swapSymbolMap, i.currentSwapSymbolMap(), skipped)
 	}
 
-	i.isLoaded = true
-	i.swapExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	i.cache.publish(func() {
+		i.swapSymbolMap = swapSymbolMap
+		i.swapExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	})
 
 	return nil
 }
 
+func fetchSunxContractRiskLimit(contractCode string) (string, string, string, error) {
+	riskLimitRes, err := requireExchangeInfoResult(sunx.NewPublicRestClient().NewPublicRestPublicRiskLimit().ContractCode(contractCode).Do())
+	if err != nil {
+		return "", "", "", err
+	}
+	if len(riskLimitRes.Data) == 0 {
+		return "", "", "", fmt.Errorf("data is empty")
+	}
+	return riskLimitRes.Data[0].MaxLever, riskLimitRes.Data[0].MinVolume, riskLimitRes.Data[0].MaxVolume, nil
+}
+
+func sunxFillSwapSymbolMap(
+	dst *MySyncMap[string, *sunxContractInfo],
+	rows []mysunxapi.PublicRestPublicContractInfoResRow,
+	fetch sunxRiskLimitFetcher,
+) []string {
+	pending := rows
+	for attempt := 0; attempt < sunxRiskLimitFetchAttempts && len(pending) > 0; attempt++ {
+		failed := make([]mysunxapi.PublicRestPublicContractInfoResRow, 0)
+		for _, v := range pending {
+			maxLeverage, minVolume, maxVolume, err := fetch(v.ContractCode)
+			if err != nil {
+				log.Errorf("[%s] %s", v.ContractCode, err.Error())
+				failed = append(failed, v)
+				continue
+			}
+			dst.Store(v.ContractCode, &sunxContractInfo{
+				PublicRestPublicContractInfoResRow: v,
+				MinLeverage:                        "1",
+				MaxLeverage:                        maxLeverage,
+				MinVolume:                          minVolume,
+				MaxVolume:                          maxVolume,
+			})
+		}
+		pending = failed
+	}
+
+	skipped := make([]string, 0, len(pending))
+	for _, v := range pending {
+		skipped = append(skipped, v.ContractCode)
+	}
+	return skipped
+}
+
+func sunxMergeSkippedContracts(
+	dst *MySyncMap[string, *sunxContractInfo],
+	old *MySyncMap[string, *sunxContractInfo],
+	skipped []string,
+) {
+	if dst == nil || old == nil {
+		return
+	}
+	for _, code := range skipped {
+		if _, ok := dst.Load(code); ok {
+			continue
+		}
+		if v, ok := old.Load(code); ok && v != nil {
+			dst.Store(code, v)
+		}
+	}
+}
+
 func (i *SunxExchangeInfo) Refresh() error {
-	i.isLoaded = false
-	return i.loadExchangeInfo()
+	return i.cache.refresh(i.loadExchangeInfo)
+}
+
+func (e *SunxExchangeInfo) currentSwapSymbolMap() *MySyncMap[string, *sunxContractInfo] {
+	var swapSymbolMap *MySyncMap[string, *sunxContractInfo]
+	e.cache.snapshot(func() {
+		swapSymbolMap = e.swapSymbolMap
+	})
+	return swapSymbolMap
 }
 
 func (e *SunxExchangeInfo) GetSymbolInfo(accountType string, symbol string) (TradeSymbolInfo, error) {
-	if !e.isLoaded {
-		err := e.loadExchangeInfo()
-		if err != nil {
-			return nil, err
-		}
+	if err := e.cache.ensureLoaded(e.loadExchangeInfo); err != nil {
+		return nil, err
 	}
+	swapSymbolMap := e.currentSwapSymbolMap()
+	if swapSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
+	return e.lookupSymbolInfo(accountType, symbol, swapSymbolMap)
+}
 
+func (e *SunxExchangeInfo) lookupSymbolInfo(accountType string, symbol string, swapSymbolMap *MySyncMap[string, *sunxContractInfo]) (TradeSymbolInfo, error) {
 	var pricePrecision, amtPrecision, maxOrderNum int
 	var tickSize, minPrice, maxPrice = "0", "0", "0"
 	var lotSize, minAmt, maxLmtAmt, maxMktAmt = "0", "0", "0", "0"
@@ -91,8 +151,8 @@ func (e *SunxExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tra
 
 	switch SunxAccountType(accountType) {
 	case SUNX_ACCOUNT_TYPE_SWAP:
-		v, ok := e.swapSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := swapSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		splitContractCode := strings.Split(v.ContractCode, "-")
@@ -163,26 +223,20 @@ func (e *SunxExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tra
 }
 
 func (e *SunxExchangeInfo) GetAllSymbolInfo(accountType string) ([]TradeSymbolInfo, error) {
-	if !e.isLoaded {
-		err := e.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := e.cache.ensureLoaded(e.loadExchangeInfo); err != nil {
+		return nil, err
+	}
+	swapSymbolMap := e.currentSwapSymbolMap()
+	if swapSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
 	}
 
-	var symbolInfoList []TradeSymbolInfo
 	switch SunxAccountType(accountType) {
 	case SUNX_ACCOUNT_TYPE_SWAP:
-		e.swapSymbolMap.Range(func(key string, value *sunxContractInfo) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(swapSymbolMap, func(symbol string, _ *sunxContractInfo) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, swapSymbolMap)
 		})
 	default:
 		return nil, ErrorAccountType
 	}
-	return symbolInfoList, nil
 }

@@ -6,9 +6,7 @@ type SunxExchange struct {
 
 // 获取交易规范
 func (b *SunxExchange) NewExchangeInfo() TradeExchangeInfo {
-	return &SunxExchangeInfo{
-		isLoaded: false,
-	}
+	return &SunxExchangeInfo{}
 }
 
 // 获取市场数据

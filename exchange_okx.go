@@ -6,9 +6,7 @@ type OkxExchange struct {
 
 // 获取交易规范
 func (o *OkxExchange) NewExchangeInfo() TradeExchangeInfo {
-	return &OkxExchangeInfo{
-		isLoaded: false,
-	}
+	return &OkxExchangeInfo{}
 }
 
 // 获取市场数据

@@ -6,7 +6,7 @@ import (
 
 type OkxExchangeInfo struct {
 	ExchangeBase
-	isLoaded               bool
+	cache                  exchangeInfoCache
 	spotSymbolMap          *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]
 	swapSymbolMap          *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]
 	futuresSymbolMap       *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]
@@ -20,63 +20,97 @@ type okxSymbolInfo struct {
 }
 
 func (e *OkxExchangeInfo) loadExchangeInfo() error {
-	e.spotSymbolMap = GetPointer(NewMySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]())
-	e.swapSymbolMap = GetPointer(NewMySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]())
-	e.futuresSymbolMap = GetPointer(NewMySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]())
+	spotSymbolMap := GetPointer(NewMySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]())
+	swapSymbolMap := GetPointer(NewMySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]())
+	futuresSymbolMap := GetPointer(NewMySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]())
 
 	var err error
-	spotRes, err := okx.NewRestClient("", "", "").PublicRestClient().
-		NewPublicRestPublicInstruments().InstType(OKX_AC_SPOT.String()).Do()
+	spotRes, err := requireExchangeInfoResult(okx.NewRestClient("", "", "").PublicRestClient().
+		NewPublicRestPublicInstruments().InstType(OKX_AC_SPOT.String()).Do())
 	if err != nil {
 		return err
 	}
-	swapRes, err := okx.NewRestClient("", "", "").PublicRestClient().
-		NewPublicRestPublicInstruments().InstType(OKX_AC_SWAP.String()).Do()
+	swapRes, err := requireExchangeInfoResult(okx.NewRestClient("", "", "").PublicRestClient().
+		NewPublicRestPublicInstruments().InstType(OKX_AC_SWAP.String()).Do())
 	if err != nil {
 		return err
 	}
-	futuresRes, err := okx.NewRestClient("", "", "").PublicRestClient().
-		NewPublicRestPublicInstruments().InstType(OKX_AC_FUTURES.String()).Do()
+	futuresRes, err := requireExchangeInfoResult(okx.NewRestClient("", "", "").PublicRestClient().
+		NewPublicRestPublicInstruments().InstType(OKX_AC_FUTURES.String()).Do())
 	if err != nil {
 		return err
 	}
 	for _, v := range spotRes.Data {
 		newSymbol := v
-		e.spotSymbolMap.Store(v.InstId, &newSymbol)
+		spotSymbolMap.Store(v.InstId, &newSymbol)
 	}
 	for _, v := range swapRes.Data {
 		newSymbol := v
-		e.swapSymbolMap.Store(v.InstId, &newSymbol)
+		swapSymbolMap.Store(v.InstId, &newSymbol)
 	}
 	for _, v := range futuresRes.Data {
 		newSymbol := v
-		e.futuresSymbolMap.Store(v.InstId, &newSymbol)
+		futuresSymbolMap.Store(v.InstId, &newSymbol)
 	}
-	e.isLoaded = true
-	e.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	e.swapExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	e.futuresExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	e.cache.publish(func() {
+		e.spotSymbolMap = spotSymbolMap
+		e.swapSymbolMap = swapSymbolMap
+		e.futuresSymbolMap = futuresSymbolMap
+		e.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		e.swapExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		e.futuresExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	})
 	return nil
 }
 
 func (e *OkxExchangeInfo) Refresh() error {
-	e.isLoaded = false
-	return e.loadExchangeInfo()
+	return e.cache.refresh(e.loadExchangeInfo)
 }
+
+func (e *OkxExchangeInfo) currentSymbolMaps() (
+	*MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow],
+	*MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow],
+	*MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow],
+) {
+	var spotSymbolMap *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]
+	var swapSymbolMap *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]
+	var futuresSymbolMap *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow]
+	e.cache.snapshot(func() {
+		spotSymbolMap = e.spotSymbolMap
+		swapSymbolMap = e.swapSymbolMap
+		futuresSymbolMap = e.futuresSymbolMap
+	})
+	return spotSymbolMap, swapSymbolMap, futuresSymbolMap
+}
+
 func (e *OkxExchangeInfo) getSymbolInfoFromMap(symbolMap *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow], symbol string) (*myokxapi.PublicRestPublicInstrumentsResRow, bool) {
-	if v, ok := symbolMap.Load(symbol); ok {
+	if symbolMap == nil {
+		return nil, false
+	}
+	if v, ok := symbolMap.Load(symbol); ok && v != nil {
 		return v, true
 	}
 	return nil, false
 }
 
 func (e *OkxExchangeInfo) GetSymbolInfo(accountType string, symbol string) (TradeSymbolInfo, error) {
-	if !e.isLoaded {
-		err := e.loadExchangeInfo()
-		if err != nil {
-			return nil, err
-		}
+	if err := e.cache.ensureLoaded(e.loadExchangeInfo); err != nil {
+		return nil, err
 	}
+	spotSymbolMap, swapSymbolMap, futuresSymbolMap := e.currentSymbolMaps()
+	if spotSymbolMap == nil || swapSymbolMap == nil || futuresSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
+	return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, swapSymbolMap, futuresSymbolMap)
+}
+
+func (e *OkxExchangeInfo) lookupSymbolInfo(
+	accountType string,
+	symbol string,
+	spotSymbolMap *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow],
+	swapSymbolMap *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow],
+	futuresSymbolMap *MySyncMap[string, *myokxapi.PublicRestPublicInstrumentsResRow],
+) (TradeSymbolInfo, error) {
 
 	var pricePrecision, amtPrecision, maxOrderNum int
 	var tickSize, minPrice, maxPrice = "0", "0", "0"
@@ -90,7 +124,7 @@ func (e *OkxExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Trad
 	var ok bool
 	switch OkxAccountType(accountType) {
 	case OKX_AC_SPOT:
-		v, ok = e.getSymbolInfoFromMap(e.spotSymbolMap, symbol)
+		v, ok = e.getSymbolInfoFromMap(spotSymbolMap, symbol)
 		if !ok {
 			return nil, ErrorSymbolNotFound
 		}
@@ -98,7 +132,7 @@ func (e *OkxExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Trad
 		isContract, isContractAmt = false, false
 		contractSize, contractCoin = "0", ""
 	case OKX_AC_SWAP:
-		v, ok = e.getSymbolInfoFromMap(e.swapSymbolMap, symbol)
+		v, ok = e.getSymbolInfoFromMap(swapSymbolMap, symbol)
 		if !ok {
 			return nil, ErrorSymbolNotFound
 		}
@@ -108,7 +142,7 @@ func (e *OkxExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Trad
 		minLeverage, maxLeverage, stepLeverage = "1", v.Lever, "0.01"
 		contractType = v.CtType
 	case OKX_AC_FUTURES:
-		v, ok = e.getSymbolInfoFromMap(e.futuresSymbolMap, symbol)
+		v, ok = e.getSymbolInfoFromMap(futuresSymbolMap, symbol)
 		if !ok {
 			return nil, ErrorSymbolNotFound
 		}
@@ -167,43 +201,27 @@ func (e *OkxExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Trad
 }
 
 func (e *OkxExchangeInfo) GetAllSymbolInfo(accountType string) ([]TradeSymbolInfo, error) {
-	if !e.isLoaded {
-		err := e.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := e.cache.ensureLoaded(e.loadExchangeInfo); err != nil {
+		return nil, err
 	}
-	var symbolInfoList []TradeSymbolInfo
+	spotSymbolMap, swapSymbolMap, futuresSymbolMap := e.currentSymbolMaps()
+	if spotSymbolMap == nil || swapSymbolMap == nil || futuresSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
 	switch OkxAccountType(accountType) {
 	case OKX_AC_SPOT:
-		e.spotSymbolMap.Range(func(key string, value *myokxapi.PublicRestPublicInstrumentsResRow) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(spotSymbolMap, func(symbol string, _ *myokxapi.PublicRestPublicInstrumentsResRow) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, swapSymbolMap, futuresSymbolMap)
 		})
 	case OKX_AC_SWAP:
-		e.swapSymbolMap.Range(func(key string, value *myokxapi.PublicRestPublicInstrumentsResRow) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(swapSymbolMap, func(symbol string, _ *myokxapi.PublicRestPublicInstrumentsResRow) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, swapSymbolMap, futuresSymbolMap)
 		})
 	case OKX_AC_FUTURES:
-		e.futuresSymbolMap.Range(func(key string, value *myokxapi.PublicRestPublicInstrumentsResRow) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(futuresSymbolMap, func(symbol string, _ *myokxapi.PublicRestPublicInstrumentsResRow) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, swapSymbolMap, futuresSymbolMap)
 		})
 	default:
 		return nil, ErrorAccountType
 	}
-	return symbolInfoList, nil
 }

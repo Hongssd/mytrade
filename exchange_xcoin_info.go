@@ -6,7 +6,7 @@ import (
 
 type XcoinExchangeInfo struct {
 	ExchangeBase
-	isLoaded                       bool
+	cache                          exchangeInfoCache
 	spotSymbolMap                  *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]
 	linearPerpetualSymbolMap       *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]
 	linearFuturesSymbolMap         *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]
@@ -20,63 +20,95 @@ type xcoinSymbolInfo struct {
 }
 
 func (e *XcoinExchangeInfo) loadExchangeInfo() error {
-	e.spotSymbolMap = GetPointer(NewMySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]())
-	e.linearPerpetualSymbolMap = GetPointer(NewMySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]())
-	e.linearFuturesSymbolMap = GetPointer(NewMySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]())
+	spotSymbolMap := GetPointer(NewMySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]())
+	linearPerpetualSymbolMap := GetPointer(NewMySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]())
+	linearFuturesSymbolMap := GetPointer(NewMySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]())
 
 	var err error
 	publicRestClient := xcoin.NewRestClient("", "").PublicRestClient()
-	spotRes, err := publicRestClient.NewPublicRestPublicSymbols().BusinessType(XCOIN_ACCOUNT_TYPE_SPOT.String()).Do()
+	spotRes, err := requireExchangeInfoResult(publicRestClient.NewPublicRestPublicSymbols().BusinessType(XCOIN_ACCOUNT_TYPE_SPOT.String()).Do())
 	if err != nil {
 		return err
 	}
-	linearPerpetualRes, err := publicRestClient.NewPublicRestPublicSymbols().BusinessType(XCOIN_ACCOUNT_TYPE_LINEAR_PERPETUAL.String()).Do()
+	linearPerpetualRes, err := requireExchangeInfoResult(publicRestClient.NewPublicRestPublicSymbols().BusinessType(XCOIN_ACCOUNT_TYPE_LINEAR_PERPETUAL.String()).Do())
 	if err != nil {
 		return err
 	}
-	linearFuturesRes, err := publicRestClient.NewPublicRestPublicSymbols().BusinessType(XCOIN_ACCOUNT_TYPE_LINEAR_FUTURES.String()).Do()
+	linearFuturesRes, err := requireExchangeInfoResult(publicRestClient.NewPublicRestPublicSymbols().BusinessType(XCOIN_ACCOUNT_TYPE_LINEAR_FUTURES.String()).Do())
 	if err != nil {
 		return err
 	}
 	for _, v := range spotRes.Data {
 		newSymbol := v
-		e.spotSymbolMap.Store(v.Symbol, &newSymbol)
+		spotSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 	for _, v := range linearPerpetualRes.Data {
 		newSymbol := v
-		e.linearPerpetualSymbolMap.Store(v.Symbol, &newSymbol)
+		linearPerpetualSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 	for _, v := range linearFuturesRes.Data {
 		newSymbol := v
-		e.linearFuturesSymbolMap.Store(v.Symbol, &newSymbol)
+		linearFuturesSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 
-	e.isLoaded = true
-	e.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	e.linearPerpetualExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	e.linearFuturesExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	e.cache.publish(func() {
+		e.spotSymbolMap = spotSymbolMap
+		e.linearPerpetualSymbolMap = linearPerpetualSymbolMap
+		e.linearFuturesSymbolMap = linearFuturesSymbolMap
+		e.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		e.linearPerpetualExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		e.linearFuturesExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	})
 	return nil
 }
 
 func (e *XcoinExchangeInfo) Refresh() error {
-	e.isLoaded = false
-	return e.loadExchangeInfo()
+	return e.cache.refresh(e.loadExchangeInfo)
+}
+
+func (e *XcoinExchangeInfo) currentSymbolMaps() (
+	*MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow],
+	*MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow],
+	*MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow],
+) {
+	var spotSymbolMap *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]
+	var linearPerpetualSymbolMap *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]
+	var linearFuturesSymbolMap *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow]
+	e.cache.snapshot(func() {
+		spotSymbolMap = e.spotSymbolMap
+		linearPerpetualSymbolMap = e.linearPerpetualSymbolMap
+		linearFuturesSymbolMap = e.linearFuturesSymbolMap
+	})
+	return spotSymbolMap, linearPerpetualSymbolMap, linearFuturesSymbolMap
 }
 
 func (e *XcoinExchangeInfo) getSymbolInfoFromMap(symbolMap *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow], symbol string) (*myxcoinapi.PublicRestPublicSymbolsResRow, bool) {
-	if v, ok := symbolMap.Load(symbol); ok {
+	if symbolMap == nil {
+		return nil, false
+	}
+	if v, ok := symbolMap.Load(symbol); ok && v != nil {
 		return v, true
 	}
 	return nil, false
 }
 
 func (e *XcoinExchangeInfo) GetSymbolInfo(accountType, symbol string) (TradeSymbolInfo, error) {
-	if !e.isLoaded {
-		err := e.loadExchangeInfo()
-		if err != nil {
-			return nil, err
-		}
+	if err := e.cache.ensureLoaded(e.loadExchangeInfo); err != nil {
+		return nil, err
 	}
+	spotSymbolMap, linearPerpetualSymbolMap, linearFuturesSymbolMap := e.currentSymbolMaps()
+	if spotSymbolMap == nil || linearPerpetualSymbolMap == nil || linearFuturesSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
+	return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, linearPerpetualSymbolMap, linearFuturesSymbolMap)
+}
+
+func (e *XcoinExchangeInfo) lookupSymbolInfo(
+	accountType, symbol string,
+	spotSymbolMap *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow],
+	linearPerpetualSymbolMap *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow],
+	linearFuturesSymbolMap *MySyncMap[string, *myxcoinapi.PublicRestPublicSymbolsResRow],
+) (TradeSymbolInfo, error) {
 
 	var pricePrecision, amtPrecision, maxOrderNum int
 	var tickSize, minPrice, maxPrice = "0", "0", "0"
@@ -91,14 +123,14 @@ func (e *XcoinExchangeInfo) GetSymbolInfo(accountType, symbol string) (TradeSymb
 
 	switch XcoinAccountType(accountType) {
 	case XCOIN_ACCOUNT_TYPE_SPOT:
-		v, ok = e.getSymbolInfoFromMap(e.spotSymbolMap, symbol)
+		v, ok = e.getSymbolInfoFromMap(spotSymbolMap, symbol)
 		if !ok {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.BaseCurrency, v.QuoteCurrency
 		isContract, isContractAmt = false, false
 	case XCOIN_ACCOUNT_TYPE_LINEAR_PERPETUAL:
-		v, ok = e.getSymbolInfoFromMap(e.linearPerpetualSymbolMap, symbol)
+		v, ok = e.getSymbolInfoFromMap(linearPerpetualSymbolMap, symbol)
 		if !ok {
 			return nil, ErrorSymbolNotFound
 		}
@@ -108,7 +140,7 @@ func (e *XcoinExchangeInfo) GetSymbolInfo(accountType, symbol string) (TradeSymb
 		minLeverage, maxLeverage, stepLeverage = "1", v.MaxLeverage, "0.01"
 		contractType = v.ContractType
 	case XCOIN_ACCOUNT_TYPE_LINEAR_FUTURES:
-		v, ok = e.getSymbolInfoFromMap(e.linearFuturesSymbolMap, symbol)
+		v, ok = e.getSymbolInfoFromMap(linearFuturesSymbolMap, symbol)
 		if !ok {
 			return nil, ErrorSymbolNotFound
 		}
@@ -188,45 +220,27 @@ func (e *XcoinExchangeInfo) GetSymbolInfo(accountType, symbol string) (TradeSymb
 }
 
 func (e *XcoinExchangeInfo) GetAllSymbolInfo(accountType string) ([]TradeSymbolInfo, error) {
-	if !e.isLoaded {
-		err := e.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := e.cache.ensureLoaded(e.loadExchangeInfo); err != nil {
+		return nil, err
 	}
-
-	var symbolInfoList []TradeSymbolInfo
+	spotSymbolMap, linearPerpetualSymbolMap, linearFuturesSymbolMap := e.currentSymbolMaps()
+	if spotSymbolMap == nil || linearPerpetualSymbolMap == nil || linearFuturesSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
 	switch XcoinAccountType(accountType) {
 	case XCOIN_ACCOUNT_TYPE_SPOT:
-		e.spotSymbolMap.Range(func(key string, value *myxcoinapi.PublicRestPublicSymbolsResRow) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(spotSymbolMap, func(symbol string, _ *myxcoinapi.PublicRestPublicSymbolsResRow) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, linearPerpetualSymbolMap, linearFuturesSymbolMap)
 		})
 	case XCOIN_ACCOUNT_TYPE_LINEAR_PERPETUAL:
-		e.linearPerpetualSymbolMap.Range(func(key string, value *myxcoinapi.PublicRestPublicSymbolsResRow) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(linearPerpetualSymbolMap, func(symbol string, _ *myxcoinapi.PublicRestPublicSymbolsResRow) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, linearPerpetualSymbolMap, linearFuturesSymbolMap)
 		})
 	case XCOIN_ACCOUNT_TYPE_LINEAR_FUTURES:
-		e.linearFuturesSymbolMap.Range(func(key string, value *myxcoinapi.PublicRestPublicSymbolsResRow) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(linearFuturesSymbolMap, func(symbol string, _ *myxcoinapi.PublicRestPublicSymbolsResRow) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, linearPerpetualSymbolMap, linearFuturesSymbolMap)
 		})
 	default:
 		return nil, ErrorAccountType
 	}
-
-	return symbolInfoList, nil
 }

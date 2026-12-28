@@ -38,9 +38,7 @@ func isBitgetPosModeHedge(client *mybitgetapi.PrivateRestClient) (bool, error) {
 }
 
 func (b *BitgetExchange) NewExchangeInfo() TradeExchangeInfo {
-	return &BitgetExchangeInfo{
-		isLoaded: false,
-	}
+	return &BitgetExchangeInfo{}
 }
 
 func (b *BitgetExchange) NewMarketData() TradeMarketData {

@@ -6,7 +6,7 @@ import (
 
 type BybitExchangeInfo struct {
 	ExchangeBase
-	isLoaded               bool
+	cache                  exchangeInfoCache
 	spotSymbolMap          *MySyncMap[string, *mybybitapi.InstrumentsInfoResRow]
 	linearSymbolMap        *MySyncMap[string, *mybybitapi.InstrumentsInfoResRow]
 	inverseSymbolMap       *MySyncMap[string, *mybybitapi.InstrumentsInfoResRow]
@@ -20,98 +20,127 @@ type bybitSymbolInfo struct {
 }
 
 func (b *BybitExchangeInfo) loadExchangeInfo() error {
-	b.spotSymbolMap = GetPointer(NewMySyncMap[string, *mybybitapi.InstrumentsInfoResRow]())
-	b.linearSymbolMap = GetPointer(NewMySyncMap[string, *mybybitapi.InstrumentsInfoResRow]())
-	b.inverseSymbolMap = GetPointer(NewMySyncMap[string, *mybybitapi.InstrumentsInfoResRow]())
+	spotSymbolMap := GetPointer(NewMySyncMap[string, *mybybitapi.InstrumentsInfoResRow]())
+	linearSymbolMap := GetPointer(NewMySyncMap[string, *mybybitapi.InstrumentsInfoResRow]())
+	inverseSymbolMap := GetPointer(NewMySyncMap[string, *mybybitapi.InstrumentsInfoResRow]())
 	var err error
-	spotRes, err := mybybitapi.NewRestClient("", "").PublicRestClient().
-		NewMarketInstrumentsInfo().Category(BYBIT_AC_SPOT.String()).Limit(1000).Do()
+	spotRes, err := requireExchangeInfoResult(mybybitapi.NewRestClient("", "").PublicRestClient().
+		NewMarketInstrumentsInfo().Category(BYBIT_AC_SPOT.String()).Limit(1000).Do())
 	if err != nil {
 		return err
 	}
 	for _, v := range spotRes.Result.List {
 		newSymbol := v
-		b.spotSymbolMap.Store(v.Symbol, &newSymbol)
+		spotSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 	//bybit独有检测翻页
 	for spotRes.Result.NextPageCursor != "" {
-		spotRes, err = mybybitapi.NewRestClient("", "").PublicRestClient().
-			NewMarketInstrumentsInfo().Category(BYBIT_AC_SPOT.String()).Limit(1000).Cursor(spotRes.Result.NextPageCursor).Do()
+		spotRes, err = requireExchangeInfoResult(mybybitapi.NewRestClient("", "").PublicRestClient().
+			NewMarketInstrumentsInfo().Category(BYBIT_AC_SPOT.String()).Limit(1000).Cursor(spotRes.Result.NextPageCursor).Do())
 		if err != nil {
 			return err
 		}
 		for _, v := range spotRes.Result.List {
 			newSymbol := v
-			b.spotSymbolMap.Store(v.Symbol, &newSymbol)
+			spotSymbolMap.Store(v.Symbol, &newSymbol)
 		}
 	}
 
-	linearRes, err := mybybitapi.NewRestClient("", "").PublicRestClient().
-		NewMarketInstrumentsInfo().Category(BYBIT_AC_LINEAR.String()).Limit(1000).Do()
+	linearRes, err := requireExchangeInfoResult(mybybitapi.NewRestClient("", "").PublicRestClient().
+		NewMarketInstrumentsInfo().Category(BYBIT_AC_LINEAR.String()).Limit(1000).Do())
 	if err != nil {
 		return err
 	}
 	for _, v := range linearRes.Result.List {
 		newSymbol := v
-		b.linearSymbolMap.Store(v.Symbol, &newSymbol)
+		linearSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 
 	//bybit独有检测翻页
 	for linearRes.Result.NextPageCursor != "" {
-		linearRes, err = mybybitapi.NewRestClient("", "").PublicRestClient().
-			NewMarketInstrumentsInfo().Category(BYBIT_AC_LINEAR.String()).Limit(1000).Cursor(linearRes.Result.NextPageCursor).Do()
+		linearRes, err = requireExchangeInfoResult(mybybitapi.NewRestClient("", "").PublicRestClient().
+			NewMarketInstrumentsInfo().Category(BYBIT_AC_LINEAR.String()).Limit(1000).Cursor(linearRes.Result.NextPageCursor).Do())
 		if err != nil {
 			return err
 		}
 		for _, v := range linearRes.Result.List {
 			newSymbol := v
-			b.linearSymbolMap.Store(v.Symbol, &newSymbol)
+			linearSymbolMap.Store(v.Symbol, &newSymbol)
 		}
 	}
 
-	inverseRes, err := mybybitapi.NewRestClient("", "").PublicRestClient().
-		NewMarketInstrumentsInfo().Category(BYBIT_AC_INVERSE.String()).Limit(1000).Do()
+	inverseRes, err := requireExchangeInfoResult(mybybitapi.NewRestClient("", "").PublicRestClient().
+		NewMarketInstrumentsInfo().Category(BYBIT_AC_INVERSE.String()).Limit(1000).Do())
 	if err != nil {
 		return err
 	}
 	for _, v := range inverseRes.Result.List {
 		newSymbol := v
-		b.inverseSymbolMap.Store(v.Symbol, &newSymbol)
+		inverseSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 
 	//bybit独有检测翻页
 	for inverseRes.Result.NextPageCursor != "" {
-		inverseRes, err = mybybitapi.NewRestClient("", "").PublicRestClient().
-			NewMarketInstrumentsInfo().Category(BYBIT_AC_INVERSE.String()).Limit(1000).Cursor(inverseRes.Result.NextPageCursor).Do()
+		inverseRes, err = requireExchangeInfoResult(mybybitapi.NewRestClient("", "").PublicRestClient().
+			NewMarketInstrumentsInfo().Category(BYBIT_AC_INVERSE.String()).Limit(1000).Cursor(inverseRes.Result.NextPageCursor).Do())
 		if err != nil {
 			return err
 		}
 		for _, v := range inverseRes.Result.List {
 			newSymbol := v
-			b.inverseSymbolMap.Store(v.Symbol, &newSymbol)
+			inverseSymbolMap.Store(v.Symbol, &newSymbol)
 		}
 	}
-	b.isLoaded = true
-	b.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	b.linearExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	b.inverseExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	b.cache.publish(func() {
+		b.spotSymbolMap = spotSymbolMap
+		b.linearSymbolMap = linearSymbolMap
+		b.inverseSymbolMap = inverseSymbolMap
+		b.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		b.linearExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		b.inverseExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	})
 
 	return nil
 }
 
 func (b *BybitExchangeInfo) Refresh() error {
-	b.isLoaded = false
-	return b.loadExchangeInfo()
+	return b.cache.refresh(b.loadExchangeInfo)
+}
+
+func (b *BybitExchangeInfo) currentSymbolMaps() (
+	*MySyncMap[string, *mybybitapi.InstrumentsInfoResRow],
+	*MySyncMap[string, *mybybitapi.InstrumentsInfoResRow],
+	*MySyncMap[string, *mybybitapi.InstrumentsInfoResRow],
+) {
+	var spotSymbolMap *MySyncMap[string, *mybybitapi.InstrumentsInfoResRow]
+	var linearSymbolMap *MySyncMap[string, *mybybitapi.InstrumentsInfoResRow]
+	var inverseSymbolMap *MySyncMap[string, *mybybitapi.InstrumentsInfoResRow]
+	b.cache.snapshot(func() {
+		spotSymbolMap = b.spotSymbolMap
+		linearSymbolMap = b.linearSymbolMap
+		inverseSymbolMap = b.inverseSymbolMap
+	})
+	return spotSymbolMap, linearSymbolMap, inverseSymbolMap
 }
 
 func (b *BybitExchangeInfo) GetSymbolInfo(accountType string, symbol string) (TradeSymbolInfo, error) {
-	if !b.isLoaded {
-		err := b.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := b.cache.ensureLoaded(b.loadExchangeInfo); err != nil {
+		return nil, err
 	}
+	spotSymbolMap, linearSymbolMap, inverseSymbolMap := b.currentSymbolMaps()
+	if spotSymbolMap == nil || linearSymbolMap == nil || inverseSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
+	return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, linearSymbolMap, inverseSymbolMap)
+}
 
+func (b *BybitExchangeInfo) lookupSymbolInfo(
+	accountType string,
+	symbol string,
+	spotSymbolMap *MySyncMap[string, *mybybitapi.InstrumentsInfoResRow],
+	linearSymbolMap *MySyncMap[string, *mybybitapi.InstrumentsInfoResRow],
+	inverseSymbolMap *MySyncMap[string, *mybybitapi.InstrumentsInfoResRow],
+) (TradeSymbolInfo, error) {
 	var pricePrecision, amtPrecision, maxOrderNum int
 	var tickSize, minPrice, maxPrice = "0", "0", "0"
 	var lotSize, minAmt, maxLmtAmt, maxMktAmt = "0", "0", "0", "0"
@@ -122,8 +151,8 @@ func (b *BybitExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tr
 	var minLeverage, maxLeverage, stepLeverage = "0", "0", "0"
 	switch BybitAccountType(accountType) {
 	case BYBIT_AC_SPOT:
-		v, ok := b.spotSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := spotSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.BaseCoin, v.QuoteCoin
@@ -147,8 +176,8 @@ func (b *BybitExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tr
 			minNotional = v.LotSizeFilter.MinNotionalValue
 		}
 	case BYBIT_AC_LINEAR:
-		v, ok := b.linearSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := linearSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.BaseCoin, v.QuoteCoin
@@ -176,8 +205,8 @@ func (b *BybitExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tr
 		stepLeverage = v.LinearDetails.LeverageFilter.LeverageStep
 		contractType = v.ContractType
 	case BYBIT_AC_INVERSE:
-		v, ok := b.inverseSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := inverseSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.QuoteCoin, v.BaseCoin
@@ -244,43 +273,27 @@ func (b *BybitExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tr
 }
 
 func (b *BybitExchangeInfo) GetAllSymbolInfo(accountType string) ([]TradeSymbolInfo, error) {
-	if !b.isLoaded {
-		err := b.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := b.cache.ensureLoaded(b.loadExchangeInfo); err != nil {
+		return nil, err
 	}
-	var symbolInfoList []TradeSymbolInfo
+	spotSymbolMap, linearSymbolMap, inverseSymbolMap := b.currentSymbolMaps()
+	if spotSymbolMap == nil || linearSymbolMap == nil || inverseSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
 	switch BybitAccountType(accountType) {
 	case BYBIT_AC_SPOT:
-		b.spotSymbolMap.Range(func(key string, value *mybybitapi.InstrumentsInfoResRow) bool {
-			symbolInfo, err := b.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(spotSymbolMap, func(symbol string, _ *mybybitapi.InstrumentsInfoResRow) (TradeSymbolInfo, error) {
+			return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, linearSymbolMap, inverseSymbolMap)
 		})
 	case BYBIT_AC_LINEAR:
-		b.linearSymbolMap.Range(func(key string, value *mybybitapi.InstrumentsInfoResRow) bool {
-			symbolInfo, err := b.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(linearSymbolMap, func(symbol string, _ *mybybitapi.InstrumentsInfoResRow) (TradeSymbolInfo, error) {
+			return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, linearSymbolMap, inverseSymbolMap)
 		})
 	case BYBIT_AC_INVERSE:
-		b.inverseSymbolMap.Range(func(key string, value *mybybitapi.InstrumentsInfoResRow) bool {
-			symbolInfo, err := b.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(inverseSymbolMap, func(symbol string, _ *mybybitapi.InstrumentsInfoResRow) (TradeSymbolInfo, error) {
+			return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, linearSymbolMap, inverseSymbolMap)
 		})
 	default:
 		return nil, ErrorAccountType
 	}
-	return symbolInfoList, nil
 }

@@ -6,9 +6,7 @@ type XcoinExchange struct {
 
 // 获取交易规范
 func (x *XcoinExchange) NewExchangeInfo() TradeExchangeInfo {
-	return &XcoinExchangeInfo{
-		isLoaded: false,
-	}
+	return &XcoinExchangeInfo{}
 }
 
 // 获取市场数据

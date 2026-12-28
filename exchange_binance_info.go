@@ -8,7 +8,7 @@ import (
 
 type BinanceExchangeInfo struct {
 	ExchangeBase
-	isLoaded              bool
+	cache                 exchangeInfoCache
 	spotSymbolMap         *MySyncMap[string, *mybinanceapi.SpotExchangeInfoResSymbol]
 	futureSymbolMap       *MySyncMap[string, *mybinanceapi.FutureExchangeInfoResSymbol]
 	swapSymbolMap         *MySyncMap[string, *mybinanceapi.SwapExchangeInfoResSymbol]
@@ -22,55 +22,83 @@ type binanceSymbolInfo struct {
 }
 
 func (b *BinanceExchangeInfo) loadExchangeInfo() error {
-	b.spotSymbolMap = GetPointer(NewMySyncMap[string, *mybinanceapi.SpotExchangeInfoResSymbol]())
-	b.futureSymbolMap = GetPointer(NewMySyncMap[string, *mybinanceapi.FutureExchangeInfoResSymbol]())
-	b.swapSymbolMap = GetPointer(NewMySyncMap[string, *mybinanceapi.SwapExchangeInfoResSymbol]())
+	spotSymbolMap := GetPointer(NewMySyncMap[string, *mybinanceapi.SpotExchangeInfoResSymbol]())
+	futureSymbolMap := GetPointer(NewMySyncMap[string, *mybinanceapi.FutureExchangeInfoResSymbol]())
+	swapSymbolMap := GetPointer(NewMySyncMap[string, *mybinanceapi.SwapExchangeInfoResSymbol]())
 	var err error
-	spotRes, err := binance.NewSpotRestClient("", "").NewExchangeInfo().Do()
+	spotRes, err := requireExchangeInfoResult(binance.NewSpotRestClient("", "").NewExchangeInfo().Do())
 	if err != nil {
 		return err
 	}
-	futureRes, err := binance.NewFutureRestClient("", "").NewExchangeInfo().Do()
+	futureRes, err := requireExchangeInfoResult(binance.NewFutureRestClient("", "").NewExchangeInfo().Do())
 	if err != nil {
 		return err
 	}
-	swapRes, err := binance.NewSwapRestClient("", "").NewExchangeInfo().Do()
+	swapRes, err := requireExchangeInfoResult(binance.NewSwapRestClient("", "").NewExchangeInfo().Do())
 	if err != nil {
 		return err
 	}
 	for _, v := range spotRes.Symbols {
 		newSymbol := v
-		b.spotSymbolMap.Store(v.Symbol, &newSymbol)
+		spotSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 	for _, v := range futureRes.Symbols {
 		newSymbol := v
-		b.futureSymbolMap.Store(v.Symbol, &newSymbol)
+		futureSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 	for _, v := range swapRes.Symbols {
 		newSymbol := v
-		b.swapSymbolMap.Store(v.Symbol, &newSymbol)
+		swapSymbolMap.Store(v.Symbol, &newSymbol)
 	}
-	b.isLoaded = true
-	b.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	b.futureExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	b.swapExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-
+	b.cache.publish(func() {
+		b.spotSymbolMap = spotSymbolMap
+		b.futureSymbolMap = futureSymbolMap
+		b.swapSymbolMap = swapSymbolMap
+		b.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		b.futureExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		b.swapExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	})
 	return nil
 }
 
 func (b *BinanceExchangeInfo) Refresh() error {
-	b.isLoaded = false
-	return b.loadExchangeInfo()
+	return b.cache.refresh(b.loadExchangeInfo)
+}
+
+func (b *BinanceExchangeInfo) currentSymbolMaps() (
+	*MySyncMap[string, *mybinanceapi.SpotExchangeInfoResSymbol],
+	*MySyncMap[string, *mybinanceapi.FutureExchangeInfoResSymbol],
+	*MySyncMap[string, *mybinanceapi.SwapExchangeInfoResSymbol],
+) {
+	var spotSymbolMap *MySyncMap[string, *mybinanceapi.SpotExchangeInfoResSymbol]
+	var futureSymbolMap *MySyncMap[string, *mybinanceapi.FutureExchangeInfoResSymbol]
+	var swapSymbolMap *MySyncMap[string, *mybinanceapi.SwapExchangeInfoResSymbol]
+	b.cache.snapshot(func() {
+		spotSymbolMap = b.spotSymbolMap
+		futureSymbolMap = b.futureSymbolMap
+		swapSymbolMap = b.swapSymbolMap
+	})
+	return spotSymbolMap, futureSymbolMap, swapSymbolMap
 }
 
 func (b *BinanceExchangeInfo) GetSymbolInfo(accountType string, symbol string) (TradeSymbolInfo, error) {
-	if !b.isLoaded {
-		err := b.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := b.cache.ensureLoaded(b.loadExchangeInfo); err != nil {
+		return nil, err
 	}
+	spotSymbolMap, futureSymbolMap, swapSymbolMap := b.currentSymbolMaps()
+	if spotSymbolMap == nil || futureSymbolMap == nil || swapSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
+	return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futureSymbolMap, swapSymbolMap)
+}
 
+func (b *BinanceExchangeInfo) lookupSymbolInfo(
+	accountType string,
+	symbol string,
+	spotSymbolMap *MySyncMap[string, *mybinanceapi.SpotExchangeInfoResSymbol],
+	futureSymbolMap *MySyncMap[string, *mybinanceapi.FutureExchangeInfoResSymbol],
+	swapSymbolMap *MySyncMap[string, *mybinanceapi.SwapExchangeInfoResSymbol],
+) (TradeSymbolInfo, error) {
 	var pricePrecision, amtPrecision, maxOrderNum int
 	var tickSize, minPrice, maxPrice = "0", "0", "0"
 	var lotSize, minAmt, maxLmtAmt, maxMktAmt = "0", "0", "0", "0"
@@ -81,8 +109,8 @@ func (b *BinanceExchangeInfo) GetSymbolInfo(accountType string, symbol string) (
 	var minLeverage, maxLeverage, stepLeverage = "0", "0", "0"
 	switch BinanceAccountType(accountType) {
 	case BN_AC_SPOT:
-		v, ok := b.spotSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := spotSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.BaseAsset, v.QuoteAsset
@@ -110,8 +138,8 @@ func (b *BinanceExchangeInfo) GetSymbolInfo(accountType string, symbol string) (
 			}
 		}
 	case BN_AC_FUTURE:
-		v, ok := b.futureSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := futureSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.BaseAsset, v.QuoteAsset
@@ -140,8 +168,8 @@ func (b *BinanceExchangeInfo) GetSymbolInfo(accountType string, symbol string) (
 			}
 		}
 	case BN_AC_SWAP:
-		v, ok := b.swapSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := swapSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.QuoteAsset, v.BaseAsset
@@ -210,46 +238,28 @@ func (b *BinanceExchangeInfo) GetSymbolInfo(accountType string, symbol string) (
 }
 
 func (b *BinanceExchangeInfo) GetAllSymbolInfo(accountType string) ([]TradeSymbolInfo, error) {
-
-	if !b.isLoaded {
-		err := b.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := b.cache.ensureLoaded(b.loadExchangeInfo); err != nil {
+		return nil, err
 	}
-
-	var symbolInfoList []TradeSymbolInfo
+	spotSymbolMap, futureSymbolMap, swapSymbolMap := b.currentSymbolMaps()
+	if spotSymbolMap == nil || futureSymbolMap == nil || swapSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
 
 	switch BinanceAccountType(accountType) {
 	case BN_AC_SPOT:
-		b.spotSymbolMap.Range(func(key string, value *mybinanceapi.SpotExchangeInfoResSymbol) bool {
-			symbolInfo, err := b.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(spotSymbolMap, func(symbol string, _ *mybinanceapi.SpotExchangeInfoResSymbol) (TradeSymbolInfo, error) {
+			return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futureSymbolMap, swapSymbolMap)
 		})
 	case BN_AC_FUTURE:
-		b.futureSymbolMap.Range(func(key string, value *mybinanceapi.FutureExchangeInfoResSymbol) bool {
-			symbolInfo, err := b.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(futureSymbolMap, func(symbol string, _ *mybinanceapi.FutureExchangeInfoResSymbol) (TradeSymbolInfo, error) {
+			return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futureSymbolMap, swapSymbolMap)
 		})
 	case BN_AC_SWAP:
-		b.swapSymbolMap.Range(func(key string, value *mybinanceapi.SwapExchangeInfoResSymbol) bool {
-			symbolInfo, err := b.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(swapSymbolMap, func(symbol string, _ *mybinanceapi.SwapExchangeInfoResSymbol) (TradeSymbolInfo, error) {
+			return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futureSymbolMap, swapSymbolMap)
 		})
 	default:
 		return nil, ErrorAccountType
 	}
-	return symbolInfoList, nil
 }

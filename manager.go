@@ -52,11 +52,11 @@ func (e *ExchangeManager) getTradeExchangeInfo(exchange string) (TradeExchangeIn
 	if !ok {
 		return nil, errors.Join(errors.New(exchange), ErrorNotSupport)
 	}
-	tradeExchangeInfo, ok := e.ExchangeInfoMap.Load(exchange)
-	if !ok {
-		tradeExchangeInfo = tradeExchange.NewExchangeInfo()
-		e.ExchangeInfoMap.Store(exchange, tradeExchangeInfo)
+	if tradeExchangeInfo, ok := e.ExchangeInfoMap.Load(exchange); ok {
+		return tradeExchangeInfo, nil
 	}
+	created := tradeExchange.NewExchangeInfo()
+	tradeExchangeInfo, _ := e.ExchangeInfoMap.LoadOrStore(exchange, created)
 	return tradeExchangeInfo, nil
 }
 
@@ -108,6 +108,8 @@ func (e *ExchangeManager) getTradeAccount(exchange string, apikey, apiSecret, pa
 	return tradeAccount, nil
 }
 
+var exchangeInfoRefreshRetryInterval = 5 * time.Second
+
 // 刷新交易所规范
 func (e *ExchangeManager) RefreshExchangeInfo(exchange string) error {
 	tradeExchangeInfo, err := e.getTradeExchangeInfo(exchange)
@@ -121,8 +123,12 @@ func (e *ExchangeManager) RefreshExchangeInfo(exchange string) error {
 	for err != nil && retry < 5 {
 		retry++
 		log.Errorf("刷新交易规范失败，重试第%d次:%s", retry, err.Error())
-		time.Sleep(5 * time.Second)
+		time.Sleep(exchangeInfoRefreshRetryInterval)
 		err = tradeExchangeInfo.Refresh()
+	}
+	if err != nil {
+		log.Errorf("%s刷新交易规范失败:%s", exchange, err.Error())
+		return err
 	}
 	log.Infof("%s刷新交易规范成功", exchange)
 	return nil

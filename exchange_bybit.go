@@ -5,9 +5,7 @@ type BybitExchange struct {
 }
 
 func (b *BybitExchange) NewExchangeInfo() TradeExchangeInfo {
-	return &BybitExchangeInfo{
-		isLoaded: false,
-	}
+	return &BybitExchangeInfo{}
 }
 
 // 获取市场数据

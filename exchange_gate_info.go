@@ -1,6 +1,7 @@
 package mytrade
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -10,7 +11,7 @@ import (
 
 type GateExchangeInfo struct {
 	ExchangeBase
-	isLoaded                   bool
+	cache                      exchangeInfoCache
 	spotSymbolMap              *MySyncMap[string, *mygateapi.PublicRestSpotCurrencyPairCommon]
 	futuresSymbolMap           *MySyncMap[string, *mygateapi.ContractCommon]
 	deliverySymbolMap          *MySyncMap[string, *mygateapi.DeliveryContractCommon]
@@ -26,72 +27,118 @@ type gateSymbolInfo struct {
 }
 
 func (e *GateExchangeInfo) loadExchangeInfo() error {
-	e.spotSymbolMap = GetPointer(NewMySyncMap[string, *mygateapi.PublicRestSpotCurrencyPairCommon]())
-	e.futuresSymbolMap = GetPointer(NewMySyncMap[string, *mygateapi.ContractCommon]())
-	e.deliverySymbolMap = GetPointer(NewMySyncMap[string, *mygateapi.DeliveryContractCommon]())
-	e.spotIsolatedMarginLeverage = GetPointer(NewMySyncMap[string, decimal.Decimal]())
+	spotSymbolMap := GetPointer(NewMySyncMap[string, *mygateapi.PublicRestSpotCurrencyPairCommon]())
+	futuresSymbolMap := GetPointer(NewMySyncMap[string, *mygateapi.ContractCommon]())
+	deliverySymbolMap := GetPointer(NewMySyncMap[string, *mygateapi.DeliveryContractCommon]())
+	spotIsolatedMarginLeverage := GetPointer(NewMySyncMap[string, decimal.Decimal]())
 
 	var err error
-	spotRes, err := mygateapi.NewRestClient("", "").PublicRestClient().
-		NewPublicRestCurrencyPairsAll().Do()
+	spotRes, err := requireExchangeInfoResult(mygateapi.NewRestClient("", "").PublicRestClient().
+		NewPublicRestCurrencyPairsAll().Do())
 	if err != nil {
 		return err
 	}
 
-	spotMarginRes, err := mygateapi.NewRestClient("", "").PublicRestClient().
-		NewPublicRestMarginUniCurrencyPairs().Do()
+	spotMarginRes, err := requireExchangeInfoResult(mygateapi.NewRestClient("", "").PublicRestClient().
+		NewPublicRestMarginUniCurrencyPairs().Do())
 	if err != nil {
 		return err
 	}
 
 	for _, v := range spotMarginRes.Data {
-		e.spotIsolatedMarginLeverage.Store(v.CurrencyPair, decimal.RequireFromString(v.Leverage))
+		leverage, parseErr := parseGateMarginLeverage(v.CurrencyPair, v.Leverage)
+		if parseErr != nil {
+			return parseErr
+		}
+		spotIsolatedMarginLeverage.Store(v.CurrencyPair, leverage)
 	}
 
-	futuresRes, err := mygateapi.NewRestClient("", "").PublicRestClient().
-		NewPublicRestFuturesSettleContracts().Settle("usdt").Do()
+	futuresRes, err := requireExchangeInfoResult(mygateapi.NewRestClient("", "").PublicRestClient().
+		NewPublicRestFuturesSettleContracts().Settle("usdt").Do())
 	if err != nil {
 		return err
 	}
 
-	deliveryRes, err := mygateapi.NewRestClient("", "").PublicRestClient().
-		NewPublicRestDeliverySettleContracts().Settle("usdt").Do()
+	deliveryRes, err := requireExchangeInfoResult(mygateapi.NewRestClient("", "").PublicRestClient().
+		NewPublicRestDeliverySettleContracts().Settle("usdt").Do())
 	if err != nil {
 		return err
 	}
 
 	for _, v := range spotRes.Data {
 		newSymbol := v
-		e.spotSymbolMap.Store(v.ID, &newSymbol)
+		spotSymbolMap.Store(v.ID, &newSymbol)
 	}
 	for _, v := range deliveryRes.Data {
 		newSymbol := v
-		e.deliverySymbolMap.Store(v.Name, &newSymbol)
+		deliverySymbolMap.Store(v.Name, &newSymbol)
 	}
 	for _, v := range futuresRes.Data {
 		newSymbol := v
-		e.futuresSymbolMap.Store(v.Name, &newSymbol)
+		futuresSymbolMap.Store(v.Name, &newSymbol)
 	}
-	e.isLoaded = true
-	e.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	e.deliveryExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	e.futuresExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	e.cache.publish(func() {
+		e.spotSymbolMap = spotSymbolMap
+		e.futuresSymbolMap = futuresSymbolMap
+		e.deliverySymbolMap = deliverySymbolMap
+		e.spotIsolatedMarginLeverage = spotIsolatedMarginLeverage
+		e.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		e.deliveryExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		e.futuresExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	})
 	return nil
 }
 
+func parseGateMarginLeverage(pair, raw string) (decimal.Decimal, error) {
+	leverage, err := decimal.NewFromString(strings.TrimSpace(raw))
+	if err != nil {
+		return decimal.Zero, fmt.Errorf("gate isolated margin leverage %s: %w", pair, err)
+	}
+	return leverage, nil
+}
+
 func (e *GateExchangeInfo) Refresh() error {
-	e.isLoaded = false
-	return e.loadExchangeInfo()
+	return e.cache.refresh(e.loadExchangeInfo)
+}
+
+func (e *GateExchangeInfo) currentSymbolMaps() (
+	*MySyncMap[string, *mygateapi.PublicRestSpotCurrencyPairCommon],
+	*MySyncMap[string, *mygateapi.ContractCommon],
+	*MySyncMap[string, *mygateapi.DeliveryContractCommon],
+	*MySyncMap[string, decimal.Decimal],
+) {
+	var spotSymbolMap *MySyncMap[string, *mygateapi.PublicRestSpotCurrencyPairCommon]
+	var futuresSymbolMap *MySyncMap[string, *mygateapi.ContractCommon]
+	var deliverySymbolMap *MySyncMap[string, *mygateapi.DeliveryContractCommon]
+	var spotIsolatedMarginLeverage *MySyncMap[string, decimal.Decimal]
+	e.cache.snapshot(func() {
+		spotSymbolMap = e.spotSymbolMap
+		futuresSymbolMap = e.futuresSymbolMap
+		deliverySymbolMap = e.deliverySymbolMap
+		spotIsolatedMarginLeverage = e.spotIsolatedMarginLeverage
+	})
+	return spotSymbolMap, futuresSymbolMap, deliverySymbolMap, spotIsolatedMarginLeverage
 }
 
 func (e *GateExchangeInfo) GetSymbolInfo(accountType string, symbol string) (TradeSymbolInfo, error) {
-	if !e.isLoaded {
-		err := e.loadExchangeInfo()
-		if err != nil {
-			return nil, err
-		}
+	if err := e.cache.ensureLoaded(e.loadExchangeInfo); err != nil {
+		return nil, err
 	}
+	spotSymbolMap, futuresSymbolMap, deliverySymbolMap, spotIsolatedMarginLeverage := e.currentSymbolMaps()
+	if spotSymbolMap == nil || futuresSymbolMap == nil || deliverySymbolMap == nil || spotIsolatedMarginLeverage == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
+	return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futuresSymbolMap, deliverySymbolMap, spotIsolatedMarginLeverage)
+}
 
+func (e *GateExchangeInfo) lookupSymbolInfo(
+	accountType string,
+	symbol string,
+	spotSymbolMap *MySyncMap[string, *mygateapi.PublicRestSpotCurrencyPairCommon],
+	futuresSymbolMap *MySyncMap[string, *mygateapi.ContractCommon],
+	deliverySymbolMap *MySyncMap[string, *mygateapi.DeliveryContractCommon],
+	spotIsolatedMarginLeverage *MySyncMap[string, decimal.Decimal],
+) (TradeSymbolInfo, error) {
 	var pricePrecision, amtPrecision, maxOrderNum int
 	var tickSize, minPrice, maxPrice = "0", "0", "0"
 	var lotSize, minAmt, maxLmtAmt, maxMktAmt = "0", "0", "0", "0"
@@ -105,14 +152,14 @@ func (e *GateExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tra
 
 	switch GateAccountType(accountType) {
 	case GATE_ACCOUNT_TYPE_SPOT:
-		v, ok := e.spotSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := spotSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.Base, v.Quote
 		isContract, isContractAmt = false, false
 		contractSize, contractCoin = "0", ""
-		if isolatedMarginLeverage, ok := e.spotIsolatedMarginLeverage.Load(symbol); ok {
+		if isolatedMarginLeverage, ok := spotIsolatedMarginLeverage.Load(symbol); ok {
 			minLeverage, maxLeverage = isolatedMarginLeverage.String(), isolatedMarginLeverage.String()
 		}
 
@@ -136,8 +183,8 @@ func (e *GateExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tra
 		}
 
 	case GATE_ACCOUNT_TYPE_FUTURES:
-		v, ok := e.futuresSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := futuresSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		sp := strings.Split(v.Name, "_")
@@ -175,8 +222,8 @@ func (e *GateExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tra
 
 		isTrading = true
 	case GATE_ACCOUNT_TYPE_DELIVERY:
-		v, ok := e.deliverySymbolMap.Load(symbol)
-		if !ok {
+		v, ok := deliverySymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		sp := strings.Split(v.Underlying, "_")
@@ -253,43 +300,27 @@ func (e *GateExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tra
 }
 
 func (e *GateExchangeInfo) GetAllSymbolInfo(accountType string) ([]TradeSymbolInfo, error) {
-	if !e.isLoaded {
-		err := e.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := e.cache.ensureLoaded(e.loadExchangeInfo); err != nil {
+		return nil, err
 	}
-	var symbolInfoList []TradeSymbolInfo
+	spotSymbolMap, futuresSymbolMap, deliverySymbolMap, spotIsolatedMarginLeverage := e.currentSymbolMaps()
+	if spotSymbolMap == nil || futuresSymbolMap == nil || deliverySymbolMap == nil || spotIsolatedMarginLeverage == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
 	switch GateAccountType(accountType) {
 	case GATE_ACCOUNT_TYPE_SPOT:
-		e.spotSymbolMap.Range(func(key string, value *mygateapi.PublicRestSpotCurrencyPairCommon) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(spotSymbolMap, func(symbol string, _ *mygateapi.PublicRestSpotCurrencyPairCommon) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futuresSymbolMap, deliverySymbolMap, spotIsolatedMarginLeverage)
 		})
 	case GATE_ACCOUNT_TYPE_FUTURES:
-		e.futuresSymbolMap.Range(func(key string, value *mygateapi.ContractCommon) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(futuresSymbolMap, func(symbol string, _ *mygateapi.ContractCommon) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futuresSymbolMap, deliverySymbolMap, spotIsolatedMarginLeverage)
 		})
 	case GATE_ACCOUNT_TYPE_DELIVERY:
-		e.deliverySymbolMap.Range(func(key string, value *mygateapi.DeliveryContractCommon) bool {
-			symbolInfo, err := e.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(deliverySymbolMap, func(symbol string, _ *mygateapi.DeliveryContractCommon) (TradeSymbolInfo, error) {
+			return e.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futuresSymbolMap, deliverySymbolMap, spotIsolatedMarginLeverage)
 		})
 	default:
 		return nil, ErrorAccountType
 	}
-	return symbolInfoList, nil
 }

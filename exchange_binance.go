@@ -6,9 +6,7 @@ type BinanceExchange struct {
 
 // 获取交易规范
 func (b *BinanceExchange) NewExchangeInfo() TradeExchangeInfo {
-	return &BinanceExchangeInfo{
-		isLoaded: false,
-	}
+	return &BinanceExchangeInfo{}
 }
 
 // 获取市场数据

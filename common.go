@@ -53,6 +53,11 @@ func (m *MySyncMap[K, V]) Store(k K, v V) {
 	m.smap.Store(k, v)
 }
 
+func (m *MySyncMap[K, V]) LoadOrStore(k K, v V) (V, bool) {
+	actual, loaded := m.smap.LoadOrStore(k, v)
+	return actual.(V), loaded
+}
+
 func (m *MySyncMap[K, V]) Delete(k K) {
 	m.smap.Delete(k)
 }

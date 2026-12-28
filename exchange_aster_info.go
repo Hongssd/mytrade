@@ -6,7 +6,7 @@ import (
 
 type AsterExchangeInfo struct {
 	ExchangeBase
-	isLoaded              bool
+	cache                 exchangeInfoCache
 	spotSymbolMap         *MySyncMap[string, *myasterapi.SpotExchangeInfoResSymbol]
 	futureSymbolMap       *MySyncMap[string, *myasterapi.FutureExchangeInfoResSymbol]
 	spotExchangeInfoMap   *MySyncMap[string, TradeSymbolInfo]
@@ -18,48 +18,72 @@ type asterSymbolInfo struct {
 }
 
 func (b *AsterExchangeInfo) loadExchangeInfo() error {
-	b.spotSymbolMap = GetPointer(NewMySyncMap[string, *myasterapi.SpotExchangeInfoResSymbol]())
-	b.futureSymbolMap = GetPointer(NewMySyncMap[string, *myasterapi.FutureExchangeInfoResSymbol]())
+	spotSymbolMap := GetPointer(NewMySyncMap[string, *myasterapi.SpotExchangeInfoResSymbol]())
+	futureSymbolMap := GetPointer(NewMySyncMap[string, *myasterapi.FutureExchangeInfoResSymbol]())
 
 	var err error
-	spotRes, err := aster.NewSpotRestClient("", "").NewExchangeInfo().Do()
+	spotRes, err := requireExchangeInfoResult(aster.NewSpotRestClient("", "").NewExchangeInfo().Do())
 	if err != nil {
 		return err
 	}
-	futureRes, err := aster.NewFutureRestClient("", "").NewExchangeInfo().Do()
+	futureRes, err := requireExchangeInfoResult(aster.NewFutureRestClient("", "").NewExchangeInfo().Do())
 	if err != nil {
 		return err
 	}
 
 	for _, v := range spotRes.Symbols {
 		newSymbol := v
-		b.spotSymbolMap.Store(v.Symbol, &newSymbol)
+		spotSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 	for _, v := range futureRes.Symbols {
 		newSymbol := v
-		b.futureSymbolMap.Store(v.Symbol, &newSymbol)
+		futureSymbolMap.Store(v.Symbol, &newSymbol)
 	}
 
-	b.isLoaded = true
-	b.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
-	b.futureExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	b.cache.publish(func() {
+		b.spotSymbolMap = spotSymbolMap
+		b.futureSymbolMap = futureSymbolMap
+		b.spotExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+		b.futureExchangeInfoMap = GetPointer(NewMySyncMap[string, TradeSymbolInfo]())
+	})
 
 	return nil
 }
 
 func (b *AsterExchangeInfo) Refresh() error {
-	b.isLoaded = false
-	return b.loadExchangeInfo()
+	return b.cache.refresh(b.loadExchangeInfo)
+}
+
+func (b *AsterExchangeInfo) currentSymbolMaps() (
+	*MySyncMap[string, *myasterapi.SpotExchangeInfoResSymbol],
+	*MySyncMap[string, *myasterapi.FutureExchangeInfoResSymbol],
+) {
+	var spotSymbolMap *MySyncMap[string, *myasterapi.SpotExchangeInfoResSymbol]
+	var futureSymbolMap *MySyncMap[string, *myasterapi.FutureExchangeInfoResSymbol]
+	b.cache.snapshot(func() {
+		spotSymbolMap = b.spotSymbolMap
+		futureSymbolMap = b.futureSymbolMap
+	})
+	return spotSymbolMap, futureSymbolMap
 }
 
 func (b *AsterExchangeInfo) GetSymbolInfo(accountType string, symbol string) (TradeSymbolInfo, error) {
-	if !b.isLoaded {
-		err := b.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := b.cache.ensureLoaded(b.loadExchangeInfo); err != nil {
+		return nil, err
 	}
+	spotSymbolMap, futureSymbolMap := b.currentSymbolMaps()
+	if spotSymbolMap == nil || futureSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
+	return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futureSymbolMap)
+}
 
+func (b *AsterExchangeInfo) lookupSymbolInfo(
+	accountType string,
+	symbol string,
+	spotSymbolMap *MySyncMap[string, *myasterapi.SpotExchangeInfoResSymbol],
+	futureSymbolMap *MySyncMap[string, *myasterapi.FutureExchangeInfoResSymbol],
+) (TradeSymbolInfo, error) {
 	var pricePrecision, amtPrecision, maxOrderNum int
 	var tickSize, minPrice, maxPrice = "0", "0", "0"
 	var lotSize, minAmt, maxLmtAmt, maxMktAmt = "0", "0", "0", "0"
@@ -70,8 +94,8 @@ func (b *AsterExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tr
 	var minLeverage, maxLeverage, stepLeverage = "0", "0", "0"
 	switch AsterAccountType(accountType) {
 	case ASTER_AC_SPOT:
-		v, ok := b.spotSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := spotSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.BaseAsset, v.QuoteAsset
@@ -99,8 +123,8 @@ func (b *AsterExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tr
 			}
 		}
 	case ASTER_AC_FUTURE:
-		v, ok := b.futureSymbolMap.Load(symbol)
-		if !ok {
+		v, ok := futureSymbolMap.Load(symbol)
+		if !ok || v == nil {
 			return nil, ErrorSymbolNotFound
 		}
 		baseCoin, quoteCoin = v.BaseAsset, v.QuoteAsset
@@ -168,37 +192,24 @@ func (b *AsterExchangeInfo) GetSymbolInfo(accountType string, symbol string) (Tr
 }
 
 func (b *AsterExchangeInfo) GetAllSymbolInfo(accountType string) ([]TradeSymbolInfo, error) {
-
-	if !b.isLoaded {
-		err := b.Refresh()
-		if err != nil {
-			return nil, err
-		}
+	if err := b.cache.ensureLoaded(b.loadExchangeInfo); err != nil {
+		return nil, err
 	}
-
-	var symbolInfoList []TradeSymbolInfo
+	spotSymbolMap, futureSymbolMap := b.currentSymbolMaps()
+	if spotSymbolMap == nil || futureSymbolMap == nil {
+		return nil, ErrorExchangeInfoNotReady
+	}
 
 	switch AsterAccountType(accountType) {
 	case ASTER_AC_SPOT:
-		b.spotSymbolMap.Range(func(key string, value *myasterapi.SpotExchangeInfoResSymbol) bool {
-			symbolInfo, err := b.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(spotSymbolMap, func(symbol string, _ *myasterapi.SpotExchangeInfoResSymbol) (TradeSymbolInfo, error) {
+			return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futureSymbolMap)
 		})
 	case ASTER_AC_FUTURE:
-		b.futureSymbolMap.Range(func(key string, value *myasterapi.FutureExchangeInfoResSymbol) bool {
-			symbolInfo, err := b.GetSymbolInfo(accountType, key)
-			if err != nil {
-				return false
-			}
-			symbolInfoList = append(symbolInfoList, symbolInfo)
-			return true
+		return collectSymbolInfos(futureSymbolMap, func(symbol string, _ *myasterapi.FutureExchangeInfoResSymbol) (TradeSymbolInfo, error) {
+			return b.lookupSymbolInfo(accountType, symbol, spotSymbolMap, futureSymbolMap)
 		})
 	default:
 		return nil, ErrorAccountType
 	}
-	return symbolInfoList, nil
 }

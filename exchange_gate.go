@@ -6,9 +6,7 @@ type GateExchange struct {
 
 // 获取交易规范
 func (o *GateExchange) NewExchangeInfo() TradeExchangeInfo {
-	return &GateExchangeInfo{
-		isLoaded: false,
-	}
+	return &GateExchangeInfo{}
 }
 
 // 获取市场数据

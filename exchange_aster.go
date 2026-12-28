@@ -6,9 +6,7 @@ type AsterExchange struct {
 
 // 获取交易规范
 func (b *AsterExchange) NewExchangeInfo() TradeExchangeInfo {
-	return &AsterExchangeInfo{
-		isLoaded: false,
-	}
+	return &AsterExchangeInfo{}
 }
 
 // 获取市场数据
